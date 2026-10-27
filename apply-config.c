@@ -152,7 +152,8 @@ internal inline struct time8 parse_time(u8 *start, u8 *end) {
 internal inline void parse_config(u8 *config_file, u64 size, struct config_file_config *config,
                                   struct ptr_string *default_sound_str) {
   u8 *line_start = config_file, *line_end, *ptr = config_file;
-  u32 has_open_direct = 0, has_duration = 0, has_sound = 0;
+  u32 has_open_direct = 0, has_duration = 0, has_sound = 0, has_silent = 0, has_pause = 0,
+      has_open_direct_only = 0;
   while (ptr < config_file + size) {
     if (*ptr == '\n') {
       line_end = ptr;
@@ -210,21 +211,27 @@ internal inline void parse_config(u8 *config_file, u64 size, struct config_file_
       } else if (starteq(line_start, "silent_start=")) {
         u8 *value = line_start + 13;
         config->silent.start = parse_time(value, line_end);
+        has_silent |= 1;
       } else if (starteq(line_start, "silent_end=")) {
         u8 *value = line_start + 11;
         config->silent.end = parse_time(value, line_end);
+        has_silent |= 2;
       } else if (starteq(line_start, "pause_start=")) {
         u8 *value = line_start + 12;
         config->pause.start = parse_time(value, line_end);
+        has_pause |= 1;
       } else if (starteq(line_start, "pause_end=")) {
         u8 *value = line_start + 10;
         config->pause.end = parse_time(value, line_end);
+        has_pause |= 2;
       } else if (starteq(line_start, "open_direct_only_start=")) {
         u8 *value = line_start + 23;
         config->open_direct_only.start = parse_time(value, line_end);
+        has_open_direct_only |= 1;
       } else if (starteq(line_start, "open_direct_only_end=")) {
         u8 *value = line_start + 21;
         config->open_direct_only.end = parse_time(value, line_end);
+        has_open_direct_only |= 2;
       }
       line_start = ptr + 1;
     }
@@ -235,6 +242,12 @@ internal inline void parse_config(u8 *config_file, u64 size, struct config_file_
   if (!has_duration) {
   }
   if (!has_sound) {
+  }
+  if (!has_silent) {
+  }
+  if (!has_pause) {
+  }
+  if (!has_open_direct_only) {
   }
   // TODO: enforce time constraint
 }
@@ -321,11 +334,11 @@ int main(int argc, char *argv[]) {
   header->version = 1;
   header->num_entry = num_channels_entry;
 
-  struct config_file_entry *file_entries =
-      push(arena, num_channels_entry * sizeof(struct config_file_entry));
-
   struct config_file_config *file_config = push(arena, sizeof(struct config_file_config));
   memcpy(file_config, &parsed_config, sizeof(struct config_file_config));
+
+  struct config_file_entry *file_entries =
+      push(arena, num_channels_entry * sizeof(struct config_file_entry));
 
   u32 query_str_len = 0;
   {

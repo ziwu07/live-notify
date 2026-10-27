@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/poll.h>
 #include <sys/stat.h>
@@ -21,51 +22,19 @@
 #include <systemd/sd-bus.h>
 #include <unistd.h>
 
-#define check_CURLcode_init()                                                                      \
-  {                                                                                                \
-    if (unlikely(curlcode != CURLE_OK)) {                                                          \
-      curl_easy_cleanup(curl);                                                                     \
-      curl_global_cleanup();                                                                       \
-      fprintf(stderr, "Error at %u: %s\n", __LINE__, curl_easy_strerror(curlcode));                \
-      return 1;                                                                                    \
-    }                                                                                              \
-  }
-
-#define check_CURLcode_favicon()                                                                   \
-  {                                                                                                \
-    if (unlikely(curlcode != CURLE_OK)) {                                                          \
-      curl_easy_cleanup(curl_download);                                                            \
-      curl_easy_cleanup(curl);                                                                     \
-      curl_global_cleanup();                                                                       \
-      fprintf(stderr, "Error at %u: %s\n", __LINE__, curl_easy_strerror(curlcode));                \
-      return 1;                                                                                    \
-    }                                                                                              \
-  }
-
-#define check_CURLcode_full()                                                                      \
+#define check_CURLcode()                                                                           \
   {                                                                                                \
     if (unlikely(curlcode != CURLE_OK)) {                                                          \
       fprintf(stderr, "Error at %u: %s\n", __LINE__, curl_easy_strerror(curlcode));                \
-      goto cleanup_error;                                                                          \
+      exit(1);                                                                                     \
     }                                                                                              \
   }
 
-#define check_CURLUcode_early()                                                                    \
-  {                                                                                                \
-    if (unlikely(curlucode != CURLUE_OK)) {                                                        \
-      curl_url_cleanup(url);                                                                       \
-      curl_easy_cleanup(curl);                                                                     \
-      curl_global_cleanup();                                                                       \
-      fprintf(stderr, "Error at %u: %u\n", __LINE__, curlucode);                                   \
-      return 1;                                                                                    \
-    }                                                                                              \
-  }
-
-#define check_CURLUcode_full()                                                                     \
+#define check_CURLUcode()                                                                          \
   {                                                                                                \
     if (unlikely(curlucode != CURLUE_OK)) {                                                        \
       fprintf(stderr, "Error at %u: %u\n", __LINE__, curlucode);                                   \
-      goto cleanup_error;                                                                          \
+      exit(1);                                                                                     \
     }                                                                                              \
   }
 
@@ -367,7 +336,7 @@ internal i32 action_invoked(sd_bus_message *m, void *userdata, sd_bus_error *ret
   if (idx != -1) {
     u64 pid = fork();
     if (pid == 0) {
-      i32 fd = open("/dev/null", O_WRONLY);
+      i32 fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
       if (likely(fd != -1)) {
         dup2(fd, STDOUT_FILENO);
         dup2(fd, STDERR_FILENO);
@@ -375,6 +344,8 @@ internal i32 action_invoked(sd_bus_message *m, void *userdata, sd_bus_error *ret
       c8 *argv0 = "/usr/bin/brave";
       c8 *argv[] = {argv0, (c8 *)notify_list[idx].link, 0};
       execv(argv0, argv);
+      perror("execv failed!");
+      _exit(1);
     }
   }
   return 0;
@@ -409,10 +380,10 @@ internal inline struct parsed_config_file parse_config(u8 *config_file, i64 file
             header->version);
     exit(1);
   }
-  res.entries = (struct config_file_entry *)(header + 1);
+  res.config = (struct config_file_config *)(header + 1);
+  res.entries = (struct config_file_entry *)(res.config + 1);
   res.num_entry = header->num_entry;
-  res.config = (struct config_file_config *)(res.entries + header->num_entry);
-  res.query_str = (c8 *)(res.config + 1);
+  res.query_str = (c8 *)(res.entries + res.num_entry);
   res.string_pool = (u8 *)(res.query_str + header->query_str_len);
   u8 *end = res.string_pool + header->string_pool_len;
   expect(file_size == (end - config_file));
@@ -443,8 +414,8 @@ internal inline struct config_file_entry *bsearch_by_id(struct parsed_config_fil
 internal inline void save_session(struct live_status *current_status, u32 num_current_status) {
   c8 session_file_path[PATH_MAX];
   get_file_path(state, "session.bin", session_file_path);
-  i32 fd =
-      open(session_file_path, O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+  i32 fd = open(session_file_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC,
+                S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
   expect_errno(fd != -1, "Error opening session.bin");
   u32 len =
       sizeof(struct session_file_header) + num_current_status * sizeof(struct session_file_entry);
@@ -477,7 +448,7 @@ internal inline struct session_file restore_session() {
   c8 session_file_path[PATH_MAX];
   get_file_path(state, "session.bin", session_file_path);
   struct session_file res = {.base = 0};
-  i32 fd = open(session_file_path, O_RDONLY);
+  i32 fd = open(session_file_path, O_RDONLY | O_CLOEXEC);
   if (fd != -1) {
     struct stat st;
     {
@@ -522,13 +493,9 @@ struct notify_state {
   u32 i;
   u32 pfp_path_len; // persistent
   u32 num_new;
-  u32 puase;
+  u32 pause;
   u32 silent;
   u32 open_direct_only;
-  // bit field where 1 is a set, bit0: pause, bit1: silent, bit2: open_direct_only
-  u32 active_state_set;
-  // bit field where 1 is a reset, bit0: pause, bit1: silent, bit2: open_direct_only
-  u32 active_state_reset;
 };
 
 internal void notify(struct notify_state *state) {
@@ -569,7 +536,7 @@ internal void notify(struct notify_state *state) {
               favicon, state->config->string_pool + current_config->name.offset, cur->title, 2,
               "default", "default", 4, "category", "s", "im.received", "image-path", "s", image_uri,
               "suppress-sound", "b", 1, "urgency", "y", 1, duration);
-          expect(ret >= 0);
+          expect_dbus(ret);
         } else {
           i32 ret = sd_bus_call_method(
               state->bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
@@ -578,7 +545,7 @@ internal void notify(struct notify_state *state) {
               "default", "default", 4, "category", "s", "im.received", "image-path", "s", image_uri,
               sound_type, "s", state->config->string_pool + sound.offset, "urgency", "y", 1,
               duration);
-          expect(ret >= 0);
+          expect_dbus(ret);
         }
         u32 id = 0;
         sd_bus_message_read_basic(msg, 'u', &id);
@@ -625,7 +592,7 @@ internal void notify(struct notify_state *state) {
       }
       u64 pid = fork();
       if (pid == 0) {
-        i32 fd = open("/dev/null", O_WRONLY);
+        i32 fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (likely(fd != -1)) {
           dup2(fd, STDOUT_FILENO);
           dup2(fd, STDERR_FILENO);
@@ -633,6 +600,8 @@ internal void notify(struct notify_state *state) {
         c8 *argv0 = "/usr/bin/brave";
         c8 *argv[] = {argv0, link, 0};
         execv(argv0, argv);
+        perror("execv failed!");
+        _exit(1);
       }
     }
   }
@@ -640,6 +609,12 @@ internal void notify(struct notify_state *state) {
 
 // mins until the next time8 time that has not yet past according to tm
 internal inline u32 time_diff(struct time8 time, struct tm *tm) {
+  if (time.h == -1) {
+    return UINT32_MAX;
+  }
+  if (time.m == -1) {
+    time.m = 0;
+  }
   u32 target_m = time.h * 60 + time.m;
   u32 current_m = tm->tm_hour * 60 + tm->tm_min;
   u32 diff = target_m > current_m ? target_m - current_m : 24 * 60 - current_m + target_m;
@@ -648,29 +623,6 @@ internal inline u32 time_diff(struct time8 time, struct tm *tm) {
 
 internal void process_active_state_transition_event(struct notify_state *state,
                                                     struct config_file_config *config, i32 tfd) {
-  expect(!(state->active_state_set & state->active_state_reset));
-  if (state->active_state_set & 0b1) {
-    state->puase = 1;
-    state->active_state_set &= ~0b1;
-  } else if (state->active_state_reset & 0b1) {
-    state->puase = 0;
-    state->active_state_reset &= ~0b1;
-  }
-  if (state->active_state_set & 0b10) {
-    state->silent = 1;
-    state->active_state_set &= ~0b10;
-  } else if (state->active_state_reset & 0b10) {
-    state->silent = 0;
-    state->active_state_reset &= ~0b10;
-  }
-  if (state->active_state_set & 0b100) {
-    state->open_direct_only = 1;
-    state->active_state_set &= ~0b100;
-  } else if (state->active_state_reset & 0b100) {
-    state->open_direct_only = 0;
-    state->active_state_reset &= ~0b100;
-  }
-  expect(!(state->active_state_set) && !(state->active_state_reset));
   struct timespec ts;
   clock_gettime(CLOCK_REALTIME_COARSE, &ts);
   struct tm tm;
@@ -688,31 +640,97 @@ internal void process_active_state_transition_event(struct notify_state *state,
       min_idx = i;
     }
   }
-  switch (min_idx) {
-  case 0: {
-    state->active_state_set |= 0b1;
-  } break;
-  case 1: {
-    state->active_state_reset |= 0b1;
-  } break;
-  case 2: {
-    state->active_state_set |= 0b10;
-  } break;
-  case 3: {
-    state->active_state_reset |= 0b10;
-  } break;
-  case 4: {
-    state->active_state_set |= 0b100;
-  } break;
-  case 5: {
-    state->active_state_reset |= 0b100;
-  } break;
+  if (diffs[min_idx] == UINT32_MAX) {
+    struct itimerspec its = {.it_interval = {0}, .it_value = {0}};
+    timerfd_settime(tfd, TFD_TIMER_ABSTIME, &its, 0);
+  } else {
+    if (diffs[4] > diffs[5]) {
+      state->pause = 0;
+      state->silent = 0;
+      state->open_direct_only = 1;
+    } else if (diffs[2] > diffs[3]) {
+      state->pause = 0;
+      state->silent = 1;
+      state->open_direct_only = 0;
+    } else if (diffs[0] > diffs[1]) {
+      state->pause = 1;
+      state->silent = 0;
+      state->open_direct_only = 0;
+    } else {
+      state->pause = 0;
+      state->silent = 0;
+      state->open_direct_only = 0;
+    }
+    u32 diff = diffs[min_idx];
+    ts.tv_sec += diff * 60;
+    ts.tv_nsec = 0;
+    struct itimerspec its = {.it_interval = {0}, .it_value = ts};
+    timerfd_settime(tfd, TFD_TIMER_ABSTIME, &its, 0);
   }
-  u32 diff = diffs[min_idx];
-  ts.tv_sec += diff * 60;
-  ts.tv_nsec = 0;
-  struct itimerspec its = {.it_interval = {0}, .it_value = ts};
-  timerfd_settime(tfd, TFD_TIMER_ABSTIME, &its, 0);
+}
+internal inline u32 is_transient_curl_error(CURLcode code) {
+  switch (code) {
+  case CURLE_COULDNT_RESOLVE_PROXY:
+  case CURLE_COULDNT_RESOLVE_HOST:
+  case CURLE_COULDNT_CONNECT:
+  case CURLE_PARTIAL_FILE:
+  case CURLE_OPERATION_TIMEDOUT:
+  case CURLE_SSL_CONNECT_ERROR: // dont know about this one
+  case CURLE_INTERFACE_FAILED:
+  case CURLE_GOT_NOTHING:
+  case CURLE_SEND_ERROR:
+  case CURLE_RECV_ERROR:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+internal inline CURLcode curl_perform_retry(CURL *curl) {
+  CURLcode code;
+  for (u32 attempt = 1;; ++attempt) {
+    code = curl_easy_perform(curl);
+    if (likely(code == CURLE_OK || !is_transient_curl_error(code))) {
+      return code;
+    }
+    fprintf(stderr, "Error: network error (attempt %u/%u): %s\n", attempt, MAX_NUM_RETRY,
+            curl_easy_strerror(code));
+    if (attempt == MAX_NUM_RETRY) {
+      return code;
+    }
+    struct timespec ts = {.tv_sec = attempt * RETRY_DELAY_LINEAR_FACTOR, .tv_nsec = 0};
+    nanosleep(&ts, 0);
+  }
+}
+
+internal void download_pfp(CURL *curl_download, const c8 *path, const c8 *url) {
+  i32 ret = access(path, R_OK);
+  if (unlikely(ret == -1)) {
+    if (likely(errno == ENOENT)) {
+      CURLcode curlcode = curl_easy_setopt(curl_download, CURLOPT_URL, url);
+      check_CURLcode();
+      FILE *f = fopen(path, "wb");
+      if (unlikely(f == 0)) {
+        fprintf(stderr, "%s\n", path);
+        perror("Failed to write file");
+        exit(1);
+      }
+      curlcode = curl_easy_setopt(curl_download, CURLOPT_WRITEDATA, f);
+      check_CURLcode();
+      curlcode = curl_perform_retry(curl_download);
+      if (unlikely((curlcode != CURLE_OK))) {
+        fclose(f);
+        unlink(path);
+        fprintf(stderr, "Error at %u: %s. Continuing without this file.\n", __LINE__,
+                curl_easy_strerror(curlcode));
+        exit(1);
+      }
+      fclose(f);
+    } else {
+      perror("Failed to access file in /pfp/");
+      exit(1);
+    }
+  }
 }
 
 internal volatile sig_atomic_t quit = 0;
@@ -722,22 +740,62 @@ internal void signal_handler(i32 signal) {
   quit = 1;
 }
 
+// resources the kernel does not reclaim for us on exit; fds are left to the kernel
+global i32 cleanup_own_fifo = 0;
+global i32 cleanup_curl_inited = 0;
+global sd_bus *cleanup_bus = 0;
+global CURL *cleanup_curl = 0;
+global CURL *cleanup_curl_download = 0;
+global CURLU *cleanup_url = 0;
+global struct curl_slist *cleanup_headers = 0;
+
+internal void cleanup_all(void) {
+  if (cleanup_own_fifo) {
+    unlink(IPC_PATH);
+    cleanup_own_fifo = 0;
+  }
+  if (cleanup_bus) {
+    sd_bus_flush_close_unref(cleanup_bus);
+    cleanup_bus = 0;
+  }
+  curl_slist_free_all(cleanup_headers);
+  cleanup_headers = 0;
+  curl_url_cleanup(cleanup_url);
+  cleanup_url = 0;
+  curl_easy_cleanup(cleanup_curl);
+  cleanup_curl = 0;
+  curl_easy_cleanup(cleanup_curl_download);
+  cleanup_curl_download = 0;
+  if (cleanup_curl_inited) {
+    curl_global_cleanup();
+    cleanup_curl_inited = 0;
+  }
+}
+
 int main(int argc, char *argv[]) {
   (void)argc, (void)argv;
+  atexit(cleanup_all);
 
   i32 ipc_fd;
   {
     i32 ret = mkfifo(IPC_PATH, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
-    if (ret == -1) {
+    if (unlikely(ret == -1)) {
       if (errno == EEXIST) {
-        // TODO:
-        fprintf(stderr, "");
+        struct stat st = {};
+        if (stat(IPC_PATH, &st) == 0 && S_ISFIFO(st.st_mode)) {
+          fprintf(stderr,
+                  "Error: FIFO " IPC_PATH " already exists (another instance may be running)\n");
+        } else {
+          fprintf(stderr, "Error: " IPC_PATH " already exists but is not a FIFO\n");
+        }
       } else {
-        // TODO:
+        perror("Error creating FIFO " IPC_PATH);
       }
       return 1;
     }
-    ipc_fd = open(IPC_PATH, O_RDONLY | O_NONBLOCK);
+    cleanup_own_fifo = 1;
+    ipc_fd = open(IPC_PATH, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    expect_errno(ipc_fd != -1, "Error Opening FIFO " IPC_PATH);
   }
 
   struct arena _arena;
@@ -757,9 +815,13 @@ int main(int argc, char *argv[]) {
   {
     c8 api_key_path[PATH_MAX];
     get_file_path(config, "api-key.txt", api_key_path);
-    i32 fd = open(api_key_path, O_RDONLY);
-    if (fd == -1) {
-      fprintf(stderr, "Error: api-key.txt not found\n");
+    i32 fd = open(api_key_path, O_RDONLY | O_CLOEXEC);
+    if (unlikely(fd == -1)) {
+      if (errno == ENOENT) {
+        fprintf(stderr, "Error: api-key.txt not found, create the file and paste your api key.\n");
+        return 1;
+      }
+      perror("Error api-key.txt");
       return 1;
     }
     i32 ret = read(fd, x_api + 10, 37);
@@ -770,27 +832,27 @@ int main(int argc, char *argv[]) {
 
   // channel ids
   i32 config_fd;
-  u64 last_mtime;
   u8 *config_file;
   struct parsed_config_file config;
+  c8 config_path[PATH_MAX];
+  get_file_path(state, "config.bin", config_path);
   {
-    c8 config_path[PATH_MAX];
-    get_file_path(state, "config.bin", config_path);
-    config_fd = open(config_path, O_RDONLY);
+    config_fd = open(config_path, O_RDONLY | O_CLOEXEC);
     if (unlikely(config_fd == -1)) {
+      if (errno == ENOENT) {
+        fprintf(stderr, "Error: config.bin not found, run setup-config and apply-config first\n");
+        return 1;
+      }
       perror("Error opening config.bin");
       return 1;
     }
     struct stat st = {};
-    {
-      i32 ret = fstat(config_fd, &st);
-      check_ret_syscall("Failed to get config.bin");
-    }
+    i32 ret = fstat(config_fd, &st);
+    check_ret_syscall("Failed to get config.bin");
     i64 file_size = st.st_size;
     expect(file_size <= CHANNELS_FILE_MAX);
-    last_mtime = st.st_mtime;
     config_file = push_align(arena, CHANNELS_FILE_MAX);
-    i64 ret = read(config_fd, config_file, file_size);
+    ret = read(config_fd, config_file, file_size);
     check_ret_syscall("Failed to read config.bin");
     expect_errno(ret == file_size, "read config.bin size");
     config = parse_config(config_file, file_size);
@@ -800,7 +862,6 @@ int main(int argc, char *argv[]) {
 
   c8 pfp_path[PATH_MAX];
   u32 pfp_path_len = 0;
-  // TODO: here
   {
     pfp_path_len = get_path_xdg_cache(pfp_path);
     for (u32 j = 0; j < sizeof("/pfp/"); ++j) {
@@ -834,7 +895,7 @@ int main(int argc, char *argv[]) {
   // timerfd
   i32 tfd;
   {
-    tfd = timerfd_create(CLOCK_REALTIME, 0);
+    tfd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC);
     if (unlikely(tfd == -1)) {
       perror("Failed to create timer");
       return 1;
@@ -858,7 +919,7 @@ int main(int argc, char *argv[]) {
 
   i32 delay_tfd;
   {
-    delay_tfd = timerfd_create(CLOCK_REALTIME, 0);
+    delay_tfd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC);
     if (unlikely(delay_tfd == -1)) {
       perror("Failed to create timer");
       return 1;
@@ -876,7 +937,7 @@ int main(int argc, char *argv[]) {
 
   i32 state_timer_fd;
   {
-    state_timer_fd = timerfd_create(CLOCK_REALTIME, 0);
+    state_timer_fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC);
     if (unlikely(state_timer_fd == -1)) {
       perror("Failed to create timer");
       return 1;
@@ -901,119 +962,66 @@ int main(int argc, char *argv[]) {
       fprintf(stderr, "Error: %u\n", __LINE__);
       return 1;
     }
+    cleanup_curl_inited = 1;
     curl = curl_easy_init();
     if (unlikely(curl == 0)) {
-      curl_global_cleanup();
       fprintf(stderr, "Error: %u\n", __LINE__);
       return 1;
     }
+    cleanup_curl = curl;
     curlcode = curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
-    check_CURLcode_init();
+    check_CURLcode();
     curlcode = curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
-    check_CURLcode_init();
+    check_CURLcode();
     curlcode = curl_easy_setopt(curl, CURLOPT_USE_SSL, CURLUSESSL_ALL);
-    check_CURLcode_init();
+    check_CURLcode();
     curlcode = curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-    check_CURLcode_init();
+    check_CURLcode();
     curlcode = curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
-    check_CURLcode_init();
+    check_CURLcode();
     curlcode = curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    check_CURLcode_init();
+    check_CURLcode();
     curlcode = curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curl_error);
-    check_CURLcode_init();
+    check_CURLcode();
 
     curl_download = curl_easy_duphandle(curl);
     if (unlikely(curl_download == 0)) {
-      curl_easy_cleanup(curl);
-      curl_global_cleanup();
       fprintf(stderr, "Error: %u\n", __LINE__);
       return 1;
     }
-    {
-      memcpy(youtube_favicon, pfp_path, pfp_path_len);
-      memcpy(youtube_favicon + pfp_path_len, YOUTUBE_FAVICON, sizeof(YOUTUBE_FAVICON));
-      {
-        i32 ret = access(youtube_favicon, R_OK);
-        if (unlikely(ret == -1)) {
-          if (likely(errno == ENOENT)) {
-            curlcode = curl_easy_setopt(curl_download, CURLOPT_URL, YOUTUBE_FAVICON_URL);
-            check_CURLcode_favicon();
-            FILE *f = fopen(youtube_favicon, "wb");
-            if (unlikely(f == 0)) {
-              printf("%s\n", youtube_favicon);
-              perror("Failed to write file");
-              curl_easy_cleanup(curl_download);
-              curl_easy_cleanup(curl);
-              curl_global_cleanup();
-              return 1;
-            }
-            curlcode = curl_easy_setopt(curl_download, CURLOPT_WRITEDATA, f);
-            check_CURLcode_favicon();
-            curlcode = curl_easy_perform(curl_download);
-            check_CURLcode_favicon();
-            fclose(f);
-          } else {
-            perror("Failed to access file in /pfp/");
-            return 1;
-          }
-        }
-      }
-      memcpy(twitch_favicon, pfp_path, pfp_path_len);
-      memcpy(twitch_favicon + pfp_path_len, TWITCH_FAVICON, sizeof(TWITCH_FAVICON));
-      {
-        i32 ret = access(twitch_favicon, R_OK);
-        if (unlikely(ret == -1)) {
-          if (likely(errno == ENOENT)) {
-            curlcode = curl_easy_setopt(curl_download, CURLOPT_URL, TWITCH_FAVICON_URL);
-            check_CURLcode_favicon();
-            FILE *f = fopen(twitch_favicon, "wb");
-            if (unlikely(f == 0)) {
-              printf("%s\n", twitch_favicon);
-              perror("Failed to write file");
-              curl_easy_cleanup(curl_download);
-              curl_easy_cleanup(curl);
-              curl_global_cleanup();
-              return 1;
-            }
-            curlcode = curl_easy_setopt(curl_download, CURLOPT_WRITEDATA, f);
-            check_CURLcode_favicon();
-            curlcode = curl_easy_perform(curl_download);
-            check_CURLcode_favicon();
-            fclose(f);
-          } else {
-            perror("Failed to access file in /pfp/");
-            return 1;
-          }
-        }
-      }
-    }
+    cleanup_curl_download = curl_download;
+
+    memcpy(youtube_favicon, pfp_path, pfp_path_len);
+    memcpy(youtube_favicon + pfp_path_len, YOUTUBE_FAVICON, sizeof(YOUTUBE_FAVICON));
+    download_pfp(curl_download, youtube_favicon, YOUTUBE_FAVICON_URL);
+    memcpy(twitch_favicon, pfp_path, pfp_path_len);
+    memcpy(twitch_favicon + pfp_path_len, TWITCH_FAVICON, sizeof(TWITCH_FAVICON));
+    download_pfp(curl_download, twitch_favicon, TWITCH_FAVICON_URL);
 
     url = curl_url();
+    cleanup_url = url;
     curlucode = curl_url_set(url, CURLUPART_URL, "https://holodex.net/api/v2/users/live", 0);
-    check_CURLUcode_early();
+    check_CURLUcode();
     curlucode = curl_url_set(url, CURLUPART_QUERY, config.query_str, 0);
-    check_CURLUcode_early();
+    check_CURLUcode();
     curlcode = curl_easy_setopt(curl, CURLOPT_CURLU, url);
-    check_CURLcode_full();
+    check_CURLcode();
 
     headers = curl_slist_append(NULL, x_api);
     if (unlikely(!headers)) {
-      curl_url_cleanup(url);
-      curl_easy_cleanup(curl_download);
-      curl_easy_cleanup(curl);
-      curl_global_cleanup();
       return 1;
     }
+    cleanup_headers = headers;
     curlcode = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    check_CURLcode_full();
+    check_CURLcode();
 
     curlcode = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, (curl_write_callback)write_callback);
-    check_CURLcode_full();
+    check_CURLcode();
 
     data.buf = push_align(arena, API_DATA_SIZE);
     data.size = 0;
     curlcode = curl_easy_setopt(curl, CURLOPT_WRITEDATA, &data);
-    check_CURLcode_full();
+    check_CURLcode();
   }
 
   struct notification *notify_list;
@@ -1022,15 +1030,25 @@ int main(int argc, char *argv[]) {
     memset(notify_list, 0, NUM_NOTIFICATION_MAX * sizeof(struct notification));
     i32 ret;
     ret = sd_bus_default_user(&bus);
-    expect(ret >= 0);
+    expect_dbus(ret);
+    cleanup_bus = bus;
     ret = sd_bus_match_signal(bus, NULL, NULL, "/org/freedesktop/Notifications",
                               "org.freedesktop.Notifications", "ActionInvoked", action_invoked,
                               notify_list);
-    expect(ret >= 0);
+    expect_dbus(ret);
     ret = sd_bus_match_signal(bus, NULL, NULL, "/org/freedesktop/Notifications",
                               "org.freedesktop.Notifications", "NotificationClosed",
                               notification_closed, notify_list);
-    expect(ret >= 0);
+    expect_dbus(ret);
+  }
+
+  i32 ifd;
+  i32 wd;
+  {
+    ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    expect_errno(ifd != -1, "inotify_init");
+    wd = inotify_add_watch(ifd, config_path, IN_CLOSE_WRITE);
+    expect_errno(wd != -1, "inotify_add_watch");
   }
 
   {
@@ -1041,13 +1059,9 @@ int main(int argc, char *argv[]) {
   i32 epollfd;
   i32 sd_bus_fd;
   {
-    epollfd = epoll_create(1);
+    epollfd = epoll_create1(EPOLL_CLOEXEC);
     if (unlikely(epollfd == -1)) {
       perror("Failed to create epoll instance");
-      curl_url_cleanup(url);
-      curl_easy_cleanup(curl_download);
-      curl_easy_cleanup(curl);
-      curl_global_cleanup();
       return 1;
     }
 
@@ -1063,9 +1077,17 @@ int main(int argc, char *argv[]) {
     ret = epoll_ctl(epollfd, EPOLL_CTL_ADD, state_timer_fd, &event);
     expect_errno(ret >= 0, "epoll_ctl ADD state_timer_fd");
 
+    event.data.u32 = CONFIG_WATCH_RETURN;
+    ret = epoll_ctl(epollfd, EPOLL_CTL_ADD, ifd, &event);
+    expect_errno(ret >= 0, "epoll_ctl ADD ifd");
+
+    event.events = EPOLLIN | EPOLLET, event.data.u32 = IPC_EVENT_RETURN;
+    ret = epoll_ctl(epollfd, EPOLL_CTL_ADD, ipc_fd, &event);
+    expect_errno(ret >= 0, "epoll_ctl ADD ipc_fd");
+
     sd_bus_fd = sd_bus_get_fd(bus);
     expect(sd_bus_fd >= 0);
-    event.events = 0, event.data.u32 = SD_BUS_RETURN;
+    event.events = EPOLLIN, event.data.u32 = SD_BUS_RETURN;
     ret = epoll_ctl(epollfd, EPOLL_CTL_ADD, sd_bus_fd, &event);
     expect_errno(ret >= 0, "epoll_ctl ADD sd_bus");
   }
@@ -1080,22 +1102,21 @@ int main(int argc, char *argv[]) {
   struct live_status *previous_status = 0;
   u32 num_previous_status = 0;
   u32 next_poll = 0;
-  struct notify_state state = {.new =
-                                   push_align(arena, sizeof(struct live_status *) * NUM_LIVE_MAX),
-                               .config = &config,
-                               .youtube_favicon = youtube_favicon,
-                               .twitch_favicon = twitch_favicon,
-                               .pfp_path = pfp_path,
-                               .bus = bus,
-                               .notify_list = notify_list,
-                               .i = 0,
-                               .pfp_path_len = pfp_path_len,
-                               .num_new = 0,
-                               .puase = 0,
-                               .silent = 0,
-                               .open_direct_only = 0,
-                               .active_state_set = 0,
-                               .active_state_reset = 0};
+  struct notify_state state = {
+      .new = push_align(arena, sizeof(struct live_status *) * NUM_LIVE_MAX),
+      .config = &config,
+      .youtube_favicon = youtube_favicon,
+      .twitch_favicon = twitch_favicon,
+      .pfp_path = pfp_path,
+      .bus = bus,
+      .notify_list = notify_list,
+      .i = 0,
+      .pfp_path_len = pfp_path_len,
+      .num_new = 0,
+      .pause = 0,
+      .silent = 0,
+      .open_direct_only = 0,
+  };
 
   struct arena arena_0 = {0};
   struct arena arena_1 = {0};
@@ -1113,20 +1134,6 @@ int main(int argc, char *argv[]) {
 
   while (!quit) {
 
-    {
-      i32 poll_flags = sd_bus_get_events(bus);
-      i32 epoll_flags = 0;
-      if (poll_flags & POLLIN) {
-        epoll_flags |= EPOLLIN;
-      }
-      if (poll_flags & POLLOUT) {
-        epoll_flags |= EPOLLOUT;
-      }
-      struct epoll_event event = {.events = epoll_flags, .data.u32 = SD_BUS_RETURN};
-      i32 ret = epoll_ctl(epollfd, EPOLL_CTL_MOD, sd_bus_fd, &event);
-      expect_errno(ret >= 0, "epoll_ctl MOD sd_bus");
-    }
-
     struct epoll_event events[1] = {{0}};
     {
       i32 ret = epoll_wait(epollfd, events, 1, -1);
@@ -1134,56 +1141,121 @@ int main(int argc, char *argv[]) {
     }
 
     if (events[0].data.u32 == SD_BUS_RETURN) {
-      // TODO: error when error
-      while (sd_bus_process(bus, NULL) != 0) {
+      i32 ret;
+      while ((ret = sd_bus_process(bus, NULL))) {
+        if (unlikely(ret < 0)) {
+          fprintf(stderr, "sd_bus_process: %s\n", strerror(-ret));
+        }
       }
+    }
+
+    if (events[0].data.u32 == IPC_EVENT_RETURN) {
+      u8 buf[128];
+      u32 done = 0;
+      do {
+        i32 ret = read(ipc_fd, buf, sizeof(buf));
+        if (ret == 0) {
+          done = 1;
+        } else if (ret > 0) {
+          for (i32 i = 0; i < ret; ++i) {
+            switch (buf[i]) {
+            case 'p': {
+              state.pause = 1;
+              state.open_direct_only = 0;
+              state.silent = 0;
+            } break;
+            case 'o': {
+              state.pause = 0;
+              state.open_direct_only = 1;
+              state.silent = 0;
+            } break;
+            case 's': {
+              state.pause = 0;
+              state.open_direct_only = 0;
+              state.silent = 1;
+            } break;
+            case 'c': {
+              state.pause = 0;
+              state.open_direct_only = 0;
+              state.silent = 0;
+              fprintf(stderr, "Debug: cleared\n");
+            } break;
+            case 'k': {
+              quit = 1;
+            } break;
+            case ' ':
+            case '\t':
+            case '\r':
+            case '\n': {
+            } break;
+            default: {
+              fprintf(stderr, "Error: unknown command: %c", buf[i]);
+            } break;
+            }
+          }
+        } else {
+          expect_errno(errno == EAGAIN, "read ipc_fd");
+          done = 1;
+        }
+      } while (!done);
     }
 
     if (events[0].data.u32 == STATE_EVENT_RETURN) {
       process_active_state_transition_event(&state, config.config, state_timer_fd);
     }
 
-    if (events[0].data.u32 == TIMER_RETURN) {
-      {
-        u64 r = read(tfd, &timer_out, 8);
-        if (r != 8) {
-          goto cleanup_error;
+    if (events[0].data.u32 == CONFIG_WATCH_RETURN) {
+      u8 buf[sizeof(struct inotify_event) + NAME_MAX + 1];
+      while (1) {
+        i32 r = read(ifd, buf, sizeof(buf));
+        if (r == -1) {
+          expect_errno(errno == EAGAIN, "read ifd");
+          break;
         }
-      }
-
-      if (!state.num_new && !state.puase) {
-
-        {
-          struct stat st = {};
-          i32 ret = fstat(config_fd, &st);
-          check_ret_syscall("Failed to get config.bin");
-          expect(st.st_size <= CHANNELS_FILE_MAX);
-          u64 new_time = st.st_mtime;
-          if (unlikely(new_time != last_mtime)) {
-            i32 ret = lseek(config_fd, 0, SEEK_SET);
+        for (i32 i = 0; i < r; i += sizeof(struct inotify_event)) {
+          struct inotify_event *ev = (struct inotify_event *)(buf + i);
+          expect(ev->len == 0);
+          expect(ev->wd == wd);
+          if (ev->mask & IN_CLOSE_WRITE) {
+            struct stat st = {};
+            i32 ret = fstat(config_fd, &st);
+            check_ret_syscall("Failed to get config.bin");
+            expect(st.st_size <= CHANNELS_FILE_MAX);
+            ret = lseek(config_fd, 0, SEEK_SET);
             check_ret_syscall("Failed seek on config.bin");
             ret = read(config_fd, config_file, st.st_size);
             check_ret_syscall("Failed to read channels file");
             expect(ret == st.st_size);
-            last_mtime = new_time;
             config = parse_config(config_file, st.st_size);
             curlucode = curl_url_set(url, CURLUPART_QUERY, config.query_str, 0);
-            check_CURLUcode_full();
+            check_CURLUcode();
+            process_active_state_transition_event(&state, config.config, state_timer_fd);
           }
         }
+      }
+    }
+
+    if (events[0].data.u32 == TIMER_RETURN) {
+      {
+        u64 r = read(tfd, &timer_out, 8);
+        if (r != 8) {
+          return 1;
+        }
+      }
+
+      if (!state.num_new && !state.pause) {
 
         {
           data.size = 0;
           memset(data.buf, 0, API_DATA_SIZE);
-          curlcode = curl_easy_perform(curl);
+          curlcode = curl_perform_retry(curl);
           if (unlikely(curlcode != CURLE_OK)) {
-            if (curlcode == CURLE_OPERATION_TIMEDOUT || curlcode == CURLE_SEND_ERROR ||
-                curlcode == CURLE_RECV_ERROR || curlcode == CURLE_COULDNT_RESOLVE_HOST) {
-              fprintf(stderr, "Network error (retry): %s\n", curl_easy_strerror(curlcode));
+            if (is_transient_curl_error(curlcode)) {
+              fprintf(stderr, "Retry attempts exceeded, skipping this poll\n");
               continue;
             }
-            fprintf(stderr, "Error at %u: %s\n", __LINE__, curl_easy_strerror(curlcode));
-            goto cleanup_error;
+            fprintf(stderr, "Network error at %u: %s\n", __LINE__, curl_easy_strerror(curlcode));
+            return 1;
           }
         }
 
@@ -1195,7 +1267,7 @@ int main(int argc, char *argv[]) {
           current_status =
               parse_json(current_arena, &data, json_buf, intermediate, &num_current_status);
           if (unlikely(current_status == 0)) {
-            goto cleanup_error;
+            return 1;
           }
         }
 
@@ -1204,28 +1276,7 @@ int main(int argc, char *argv[]) {
           memcpy(photo_path, pfp_path, pfp_path_len);
           memcpy(photo_path + pfp_path_len, current_status[i].photo_path,
                  current_status[i].photo_path_len);
-          i32 ret = access(photo_path, R_OK);
-          if (unlikely(ret == -1)) {
-            if (likely(errno == ENOENT)) {
-              // download it
-              curlcode = curl_easy_setopt(curl_download, CURLOPT_URL, current_status[i].photo_url);
-              check_CURLcode_full();
-              FILE *f = fopen(photo_path, "wb");
-              if (unlikely(f == 0)) {
-                printf("%s\n", photo_path);
-                perror("Failed to write file");
-                goto cleanup_error;
-              }
-              curlcode = curl_easy_setopt(curl_download, CURLOPT_WRITEDATA, f);
-              check_CURLcode_full();
-              curlcode = curl_easy_perform(curl_download);
-              check_CURLcode_full();
-              fclose(f);
-            } else {
-              perror("Failed to access file in /pfp/");
-              goto cleanup_error;
-            }
-          }
+          download_pfp(curl_download, photo_path, (c8 *)current_status[i].photo_url);
         }
 
         state.num_new = 0;
@@ -1264,7 +1315,6 @@ int main(int argc, char *argv[]) {
           }
         }
 
-        printf("Num new: %u\n", state.num_new);
         if (state.num_new != 0) {
           state.i = 0;
 
@@ -1312,22 +1362,5 @@ int main(int argc, char *argv[]) {
 
   save_session(current_status, num_current_status);
 
-  close(config_fd);
-  sd_bus_flush_close_unref(bus);
-  curl_slist_free_all(headers);
-  curl_url_cleanup(url);
-  curl_easy_cleanup(curl);
-  curl_easy_cleanup(curl_download);
-  curl_global_cleanup();
   return 0;
-
-cleanup_error:
-  close(config_fd);
-  sd_bus_flush_close_unref(bus);
-  curl_slist_free_all(headers);
-  curl_url_cleanup(url);
-  curl_easy_cleanup(curl);
-  curl_easy_cleanup(curl_download);
-  curl_global_cleanup();
-  return 1;
 }

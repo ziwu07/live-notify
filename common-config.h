@@ -23,8 +23,8 @@ struct period {
 /*
  * file format:
  * header
+ * configs
  * entries
- * defaults
  * query string
  * string pool
  */
@@ -37,16 +37,6 @@ struct __attribute__((__packed__)) config_file_header {
   u32 string_pool_len;
 };
 
-struct __attribute__((__packed__)) config_file_entry {
-  struct offset_string id;
-  struct offset_string name;
-  struct offset_string en_name;
-  struct offset_string org;
-  i32 open_direct;
-  i32 duration;
-  struct offset_string sound;
-};
-
 struct __attribute__((__packed__)) config_file_config {
   i32 open_direct;
   // stored in ms
@@ -55,6 +45,16 @@ struct __attribute__((__packed__)) config_file_config {
   struct period silent;
   struct period pause;
   struct period open_direct_only;
+};
+
+struct __attribute__((__packed__)) config_file_entry {
+  struct offset_string id;
+  struct offset_string name;
+  struct offset_string en_name;
+  struct offset_string org;
+  i32 open_direct;
+  i32 duration;
+  struct offset_string sound;
 };
 
 internal inline i32 cmp_str(const struct ptr_string a, const struct ptr_string b) {
@@ -67,6 +67,6 @@ internal inline i32 cmp_str(const struct ptr_string a, const struct ptr_string b
 
 #define CONFIG_TXT_DEFAULT                                                                         \
   "open_direct=0\nduration=10m\nsound=message-new-instant\nsilent_start=\nsilent_end=\n"           \
-  "pause_start=23:00\npause_end=9:00\nopen_direct_only_start=\nopen_direct_only_end=\n"
+  "pause_start=\npause_end=\nopen_direct_only_start=\nopen_direct_only_end=\n"
 
 #endif

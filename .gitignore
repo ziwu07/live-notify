@@ -1,6 +1,8 @@
 *.bak
 *.rdi
 .clangd
+live-notify.raddbg
+*.log
 
 live-notify
 setup-config

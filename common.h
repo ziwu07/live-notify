@@ -15,6 +15,7 @@
 #define u64 uint64_t
 #define i64 int64_t
 #define internal static
+#define global static
 
 #define PROJECT_PATH_NAME "/live-notify"
 #define IPC_PATH "/tmp" PROJECT_PATH_NAME
@@ -28,6 +29,8 @@
 #define PFP_REL "/pfp/"
 #define DELAY_MINUTE 3
 #define NOTIFICATION_DELAY_SECOND 1
+#define MAX_NUM_RETRY 4
+#define RETRY_DELAY_LINEAR_FACTOR 5
 #define YOUTUBE_FAVICON_URL                                                                        \
   "https://www.gstatic.com/youtube/img/branding/favicon/"                                          \
   "favicon_144x144_v2.png"
@@ -38,7 +41,9 @@
 #define TIMER_RETURN 1
 #define SD_BUS_RETURN 2
 #define DELAY_RETURN 3
-#define STATE_EVENT_RETURN 3
+#define STATE_EVENT_RETURN 4
+#define IPC_EVENT_RETURN 5
+#define CONFIG_WATCH_RETURN 6
 
 #define likely(x) __builtin_expect((x), 1)
 #define unlikely(x) __builtin_expect((x), 0)
@@ -47,6 +52,14 @@
   do {                                                                                             \
     if (unlikely(!(expr))) {                                                                       \
       fprintf(stderr, "Error at %s: %u\n", __FILE__, __LINE__);                                    \
+      exit(1);                                                                                     \
+    }                                                                                              \
+  } while (0)
+
+#define expect_dbus(ret)                                                                           \
+  do {                                                                                             \
+    if (unlikely(ret < 0)) {                                                                       \
+      fprintf(stderr, "Error at %s:%u: %s\n", __FILE__, __LINE__, strerror(-ret));                 \
       exit(1);                                                                                     \
     }                                                                                              \
   } while (0)
