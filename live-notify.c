@@ -132,16 +132,18 @@ internal struct live_status *parse_json(struct arena *arena, struct api_data *da
   if (unlikely(ret < 0)) {
     switch (ret) {
     case JSMN_ERROR_INVAL:
-      fprintf(stderr, "Error: JSON parsing failed — invalid JSON input\n");
+      fprintf(stderr, "Warning: Invalid JSON input\n");
+      return 0;
       break;
     case JSMN_ERROR_NOMEM:
-      fprintf(stderr, "Error: JSON parsing failed — not enough tokens allocated\n");
+      fprintf(stderr, "Error: Not enough JSON tokens allocated\n");
+      exit(1);
       break;
     case JSMN_ERROR_PART:
-      fprintf(stderr, "Error: JSON parsing failed — truncated JSON\n");
+      fprintf(stderr, "Warning: Partial JSON input\n");
+      return 0;
       break;
     }
-    return 0;
   }
   u32 num_token = (u32)ret;
   expect(tokens[0].type == JSMN_ARRAY);
@@ -693,8 +695,7 @@ internal inline CURLcode curl_perform_retry(CURL *curl) {
     if (likely(code == CURLE_OK || !is_transient_curl_error(code))) {
       return code;
     }
-    fprintf(stderr, "Error: network error (attempt %u/%u): %s\n", attempt, MAX_NUM_RETRY,
-            curl_easy_strerror(code));
+    fprintf(stderr, "Warning: %s\n", curl_easy_strerror(code));
     if (attempt == MAX_NUM_RETRY) {
       return code;
     }
@@ -1251,7 +1252,7 @@ int main(int argc, char *argv[]) {
           curlcode = curl_perform_retry(curl);
           if (unlikely(curlcode != CURLE_OK)) {
             if (is_transient_curl_error(curlcode)) {
-              fprintf(stderr, "Retry attempts exceeded, skipping this poll\n");
+              fprintf(stderr, "Warning: Retry attempts exceeded, skipping this poll\n");
               continue;
             }
             fprintf(stderr, "Network error at %u: %s\n", __LINE__, curl_easy_strerror(curlcode));
@@ -1267,7 +1268,7 @@ int main(int argc, char *argv[]) {
           current_status =
               parse_json(current_arena, &data, json_buf, intermediate, &num_current_status);
           if (unlikely(current_status == 0)) {
-            return 1;
+            continue;
           }
         }
 
