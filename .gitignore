@@ -7,3 +7,7 @@ live-notify.raddbg
 live-notify
 live-notify-config-setup
 live-notify-config-apply
+
+src/
+pkg/
+*.tar.zst
