@@ -575,7 +575,8 @@ internal void notify(struct notify_state *state) {
           if (cur->link[0] == 0) {
             memcpy(state->notify_list[min_idx].link, YOUTUBE_LINK, sizeof(YOUTUBE_LINK) - 1);
             expect(cur->id_len + sizeof(YOUTUBE_LINK) <= LINK_MAX_LEN);
-            memcpy(state->notify_list[min_idx].link + sizeof(YOUTUBE_LINK), cur->id, cur->id_len);
+            memcpy(state->notify_list[min_idx].link + sizeof(YOUTUBE_LINK) - 1, cur->id,
+                   cur->id_len);
           } else {
             expect(cur->link_len <= LINK_MAX_LEN);
             memcpy(state->notify_list[min_idx].link, cur->link, cur->link_len);

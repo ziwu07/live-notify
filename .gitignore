@@ -5,5 +5,5 @@ live-notify.raddbg
 *.log
 
 live-notify
-setup-config
-apply-config
+live-notify-config-setup
+live-notify-config-apply
